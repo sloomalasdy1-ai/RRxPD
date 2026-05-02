@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#38d9c0" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="PedRx" />
+  <meta name="description" content="Pediatric medication dose calculator" />
+  <title>PedRx – Pediatric Drug Calculator</title>
+  <link rel="manifest" href="manifest.json" />
+  <!-- iOS icons (fallback emoji-based inline SVG) -->
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: #070f1e; }
+    #root { height: 100%; }
+    #splash {
+      position: fixed; inset: 0; background: #070f1e;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 16px; z-index: 9999;
+    }
+    #splash .logo { font-size: 3rem; }
+    #splash .title { color: #38d9c0; font-size: 1.6rem; font-weight: 900;
+      font-family: system-ui, sans-serif; letter-spacing: -1px; }
+    #splash .sub { color: #7a9cbe; font-size: 0.75rem; letter-spacing: 0.1em;
+      font-family: system-ui, sans-serif; }
+    #splash .loader { width: 40px; height: 3px; background: #1a3050; border-radius: 2px; margin-top: 8px; overflow: hidden; }
+    #splash .loader::after { content: ''; display: block; height: 100%;
+      width: 40%; background: #38d9c0; border-radius: 2px;
+      animation: slide 1s infinite ease-in-out; }
+    @keyframes slide { 0%{transform:translateX(-100%)} 100%{transform:translateX(350%)} }
+  </style>
+</head>
+<body>
+  <div id="splash">
+    <div class="logo">💊</div>
+    <div class="title">PedRx</div>
+    <div class="sub">PEDIATRIC DRUG CALCULATOR</div>
+    <div class="loader"></div>
+  </div>
+  <div id="root"></div>
+
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useMemo, useRef } = React;
+
+    const STORAGE_KEY = 'pedrx-v1';
+    const uid = () => Math.random().toString(36).slice(2, 9);
+
+    const DOSE_UNITS = ['mg/kg', 'mg', 'ml/kg', 'cc/kg', 'ml', 'mcg/kg', 'mmol/kg', 'units/kg', 'IU/kg'];
+    const FREQ_OPTIONS = [
+      'Once daily (OD)', 'Twice daily (BD)', 'Three times daily (TID)',
+      'Four times daily (QID)', 'Every 4 hours (Q4h)', 'Every 6 hours (Q6h)',
+      'Every 8 hours (Q8h)', 'Every 12 hours (Q12h)', 'Every 24 hours (Q24h)',
+      'PRN (as needed)', 'Stat (immediately)', 'Weekly', 'Monthly'
+    ];
+
+    const WEIGHT_TABLE = [
+      { months: 0,   kg: 3  },
+      { months: 1,   kg: 4  },
+      { months: 2,   kg: 5  },
+      { months: 3,   kg: 6  },
+      { months: 6,   kg: 8  },
+      { months: 9,   kg: 9  },
+      { months: 12,  kg: 10 },
+      { months: 18,  kg: 12 },
+      { months: 24,  kg: 14 },
+      { months: 36,  kg: 16 },
+      { months: 48,  kg: 18 },
+      { months: 60,  kg: 20 },
+      { months: 72,  kg: 22 },
+      { months: 84,  kg: 24 },
+      { months: 96,  kg: 26 },
+      { months: 108, kg: 30 },
+      { months: 120, kg: 32 },
+      { months: 132, kg: 34 },
+      { months: 144, kg: 36 },
+    ];
+
+    function estimateWeight(years, months) {
+      const y = parseInt(years) || 0;
+      const m = parseInt(months) || 0;
+      const totalMonths = y * 12 + m;
+      if (totalMonths < 0 || totalMonths > 144) return null;
+      const exact = WEIGHT_TABLE.find(r => r.months === totalMonths);
+      if (exact) return exact.kg;
+      const lower = [...WEIGHT_TABLE].reverse().find(r => r.months < totalMonths);
+      const upper = WEIGHT_TABLE.find(r => r.months > totalMonths);
+      if (!lower || !upper) return null;
+      const ratio = (totalMonths - lower.months) / (upper.months - lower.months);
+      return +(lower.kg + ratio * (upper.kg - lower.kg)).toFixed(1);
+    }
+
+    function calcDoseResult(med, weight) {
+      const w = parseFloat(weight);
+      const d = parseFloat(med.dose);
+      if (!w || !d || isNaN(w) || isNaN(d)) return null;
+      const unit = med.doseUnit || 'mg/kg';
+      if (unit.includes('/kg')) {
+        const raw = d * w;
+        const resultUnit = unit.split('/')[0];
+        if (med.maxDose && !isNaN(parseFloat(med.maxDose)) && raw > parseFloat(med.maxDose)) {
+          return { value: `${parseFloat(med.maxDose)} ${resultUnit}`, capped: true };
+        }
+        return { value: `${raw.toFixed(2)} ${resultUnit}`, capped: false };
+      }
+      return { value: `${d} ${unit}`, capped: false };
+    }
+
+    const C = {
+      bg: '#070f1e', surface: '#0d1b2e', surface2: '#112338',
+      border: '#1a3050', border2: '#0f2040', teal: '#38d9c0',
+      tealDim: '#1a6b60', blue: '#4a9eff', text: '#ddeeff',
+      textMid: '#7a9cbe', textDim: '#3a5a7a', red: '#ff5a6e',
+      green: '#3dcf8e', greenDim: '#0d2d1a', greenBorder: '#1a4a30',
+      yellow: '#ffd166',
+    };
+
+    const inputStyle = {
+      width: '100%', padding: '9px 12px', borderRadius: 8,
+      border: `1px solid ${C.border}`, background: C.bg,
+      color: C.text, outline: 'none', fontSize: '0.88rem',
+      boxSizing: 'border-box', fontFamily: 'inherit', transition: 'border-color 0.2s',
+    };
+    const labelSt = {
+      fontSize: '0.75rem', color: C.textMid, display: 'block',
+      marginBottom: 5, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase'
+    };
+    const saveBtnSt = {
+      background: C.teal, color: C.bg, border: 'none', borderRadius: 8,
+      padding: '10px 20px', fontWeight: 800, cursor: 'pointer',
+      fontSize: '0.9rem', transition: 'opacity 0.2s', fontFamily: 'inherit',
+    };
+    const cancelBtnSt = {
+      background: 'none', color: C.textMid, border: `1px solid ${C.border}`,
+      borderRadius: 8, padding: '10px 20px', fontWeight: 600,
+      cursor: 'pointer', fontSize: '0.9rem', fontFamily: 'inherit',
+    };
+
+    // ─── Main App ──────────────────────────────────────────────────────────────
+    function App() {
+      const [data, setData] = useState({ patientWeight: '', categories: [] });
+      const [loading, setLoading] = useState(true);
+      const [searchQ, setSearchQ] = useState('');
+      const [modal, setModal] = useState(null);
+      const [showWCalc, setShowWCalc] = useState(false);
+      const [expanded, setExpanded] = useState({ cats: {}, subs: {} });
+      const [toast, setToast] = useState(null);
+
+      useEffect(() => {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (raw) {
+            const d = JSON.parse(raw);
+            setData(d);
+            const cats = {}, subs = {};
+            d.categories?.forEach(c => {
+              cats[c.id] = true;
+              c.subcategories?.forEach(s => { subs[s.id] = true; });
+            });
+            setExpanded({ cats, subs });
+          }
+        } catch (e) {}
+        setLoading(false);
+        // Hide splash
+        const splash = document.getElementById('splash');
+        if (splash) splash.style.display = 'none';
+      }, []);
+
+      const showToast = (msg, type = 'success') => {
+        setToast({ msg, type });
+        setTimeout(() => setToast(null), 2000);
+      };
+
+      const save = useCallback((newData) => {
+        setData(newData);
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(newData)); } catch (e) {}
+      }, []);
+
+      const updateWeight = (w) => save({ ...data, patientWeight: w });
+
+      const addCategory = (name) => {
+        const cat = { id: uid(), name, subcategories: [] };
+        const nd = { ...data, categories: [...data.categories, cat] };
+        save(nd);
+        setExpanded(e => ({ ...e, cats: { ...e.cats, [cat.id]: true } }));
+        showToast(`"${name}" added`);
+      };
+      const editCategory = (catId, name) => {
+        save({ ...data, categories: data.categories.map(c => c.id === catId ? { ...c, name } : c) });
+        showToast('Category updated');
+      };
+      const deleteCategory = (catId) => {
+        save({ ...data, categories: data.categories.filter(c => c.id !== catId) });
+        showToast('Category deleted', 'error');
+      };
+
+      const addSubcategory = (catId, name) => {
+        const sub = { id: uid(), name, medications: [] };
+        save({ ...data, categories: data.categories.map(c => c.id === catId ? { ...c, subcategories: [...(c.subcategories || []), sub] } : c) });
+        setExpanded(e => ({ ...e, subs: { ...e.subs, [sub.id]: true } }));
+        showToast(`"${name}" added`);
+      };
+      const editSubcategory = (catId, subId, name) => {
+        save({ ...data, categories: data.categories.map(c => c.id === catId ? { ...c, subcategories: c.subcategories.map(s => s.id === subId ? { ...s, name } : s) } : c) });
+        showToast('Section updated');
+      };
+      const deleteSubcategory = (catId, subId) => {
+        save({ ...data, categories: data.categories.map(c => c.id === catId ? { ...c, subcategories: c.subcategories.filter(s => s.id !== subId) } : c) });
+        showToast('Section deleted', 'error');
+      };
+
+      const addMedication = (catId, subId, med) => {
+        const newMed = { id: uid(), ...med };
+        save({ ...data, categories: data.categories.map(c => c.id === catId ? { ...c, subcategories: c.subcategories.map(s => s.id === subId ? { ...s, medications: [...(s.medications || []), newMed] } : s) } : c) });
+        showToast(`"${med.name}" added`);
+      };
+      const editMedication = (catId, subId, medId, med) => {
+        save({ ...data, categories: data.categories.map(c => c.id === catId ? { ...c, subcategories: c.subcategories.map(s => s.id === subId ? { ...s, medications: s.medications.map(m => m.id === medId ? { ...m, ...med } : m) } : s) } : c) });
+        showToast('Medication updated');
+      };
+      const deleteMedication = (catId, subId, medId) => {
+        save({ ...data, categories: data.categories.map(c => c.id === catId ? { ...c, subcategories: c.subcategories.map(s => s.id === subId ? { ...s, medications: s.medications.filter(m => m.id !== medId) } : s) } : c) });
+        showToast('Medication deleted', 'error');
+      };
+
+      const searchResults = useMemo(() => {
+        if (!searchQ.trim()) return null;
+        const q = searchQ.toLowerCase();
+        const results = [];
+        data.categories?.forEach(cat => {
+          cat.subcategories?.forEach(sub => {
+            sub.medications?.forEach(med => {
+              if (
+                med.name?.toLowerCase().includes(q) ||
+                cat.name?.toLowerCase().includes(q) ||
+                sub.name?.toLowerCase().includes(q) ||
+                med.notes?.toLowerCase().includes(q)
+              ) {
+                results.push({ cat, sub, med });
+              }
+            });
+          });
+        });
+        return results;
+      }, [searchQ, data]);
+
+      if (loading) return null;
+
+      return (
+        <div style={{ minHeight: '100vh', background: C.bg, color: C.text, fontFamily: "'Segoe UI', system-ui, -apple-system, sans-serif" }}>
+          <style>{`
+            * { box-sizing: border-box; }
+            input:focus, select:focus, textarea:focus { border-color: ${C.teal} !important; }
+            button:hover { opacity: 0.85; }
+            ::-webkit-scrollbar { width: 5px; }
+            ::-webkit-scrollbar-track { background: ${C.bg}; }
+            ::-webkit-scrollbar-thumb { background: ${C.border}; border-radius: 4px; }
+            select option { background: ${C.surface}; }
+            @keyframes fadeIn { from{opacity:0;transform:translateX(-50%) translateY(-6px)} to{opacity:1;transform:translateX(-50%) translateY(0)} }
+          `}</style>
+
+          {toast && (
+            <div style={{
+              position: 'fixed', top: 16, left: '50%', transform: 'translateX(-50%)',
+              background: toast.type === 'error' ? '#3a0d15' : '#0d2d1a',
+              border: `1px solid ${toast.type === 'error' ? C.red : C.green}`,
+              color: toast.type === 'error' ? C.red : C.green,
+              borderRadius: 10, padding: '8px 18px', zIndex: 9999, fontSize: '0.85rem',
+              fontWeight: 700, whiteSpace: 'nowrap', boxShadow: '0 4px 20px rgba(0,0,0,0.5)',
+              animation: 'fadeIn 0.2s ease'
+            }}>
+              {toast.type === 'error' ? '✕ ' : '✓ '}{toast.msg}
+            </div>
+          )}
+
+          <header style={{ background: C.surface, borderBottom: `1px solid ${C.border}`, padding: '12px 16px', position: 'sticky', top: 0, zIndex: 200 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ width: 32, height: 32, background: `linear-gradient(135deg, ${C.teal}, ${C.blue})`, borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1rem' }}>💊</div>
+                <div>
+                  <div style={{ fontWeight: 900, color: C.teal, fontSize: '1.1rem', letterSpacing: '-0.5px', lineHeight: 1 }}>PedRx</div>
+                  <div style={{ fontSize: '0.62rem', color: C.textMid, letterSpacing: '0.08em' }}>PEDIATRIC DRUG CALCULATOR</div>
+                </div>
+              </div>
+              <div style={{ flex: 1 }} />
+              <button onClick={() => setModal({ type: 'addCategory' })} style={{ ...saveBtnSt, padding: '7px 13px', fontSize: '0.82rem', borderRadius: 8 }}>
+                + Category
+              </button>
+            </div>
+
+            <div style={{ position: 'relative', marginBottom: 10 }}>
+              <span style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)', color: C.textMid, fontSize: '0.9rem', pointerEvents: 'none' }}>🔍</span>
+              <input value={searchQ} onChange={e => setSearchQ(e.target.value)} placeholder="Search medications, categories..." style={{ ...inputStyle, paddingLeft: 34, paddingRight: searchQ ? 34 : 12 }} />
+              {searchQ && (
+                <button onClick={() => setSearchQ('')} style={{ position: 'absolute', right: 8, top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: C.textMid, cursor: 'pointer', fontSize: '1rem', lineHeight: 1 }}>✕</button>
+              )}
+            </div>
+
+            <div style={{ background: C.surface2, borderRadius: 10, padding: '8px 12px', display: 'flex', alignItems: 'center', gap: 8, border: `1px solid ${C.border2}` }}>
+              <span style={{ fontSize: '0.7rem', color: C.textMid, fontWeight: 800, letterSpacing: '0.08em' }}>PATIENT</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 8, padding: '4px 10px' }}>
+                <input type="number" min="0" step="0.1" value={data.patientWeight} onChange={e => updateWeight(e.target.value)} placeholder="—"
+                  style={{ width: 58, border: 'none', background: 'transparent', color: data.patientWeight ? C.teal : C.textDim, outline: 'none', fontSize: '1rem', fontWeight: 800, padding: 0, textAlign: 'center' }} />
+                <span style={{ fontSize: '0.75rem', color: C.textMid, fontWeight: 700 }}>kg</span>
+              </div>
+              {data.patientWeight && (
+                <span style={{ fontSize: '0.75rem', color: C.textMid }}>≈ {(parseFloat(data.patientWeight) * 2.205).toFixed(1)} lb</span>
+              )}
+              <div style={{ flex: 1 }} />
+              <button onClick={() => setShowWCalc(true)} style={{ background: C.surface, border: `1px solid ${C.border}`, color: C.blue, borderRadius: 7, padding: '5px 11px', cursor: 'pointer', fontSize: '0.78rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5 }}>
+                📏 Age → Wt
+              </button>
+            </div>
+          </header>
+
+          <main style={{ padding: '14px 14px 80px', maxWidth: 760, margin: '0 auto' }}>
+            {searchResults !== null ? (
+              <div>
+                <div style={{ fontSize: '0.78rem', color: C.textMid, marginBottom: 12, fontWeight: 700, letterSpacing: '0.05em' }}>
+                  {searchResults.length} RESULT{searchResults.length !== 1 ? 'S' : ''} FOR "{searchQ.toUpperCase()}"
+                </div>
+                {searchResults.length === 0 ? (
+                  <div style={{ textAlign: 'center', padding: 60, color: C.textMid }}>
+                    <div style={{ fontSize: '2.5rem', marginBottom: 12 }}>🔍</div>
+                    <div style={{ fontWeight: 700, marginBottom: 6 }}>No results found</div>
+                    <div style={{ fontSize: '0.85rem' }}>Try a different search term</div>
+                  </div>
+                ) : (
+                  searchResults.map(({ cat, sub, med }) => (
+                    <MedicationCard key={med.id} med={med} breadcrumb={`${cat.name} › ${sub.name}`}
+                      patientWeight={data.patientWeight}
+                      onEdit={() => setModal({ type: 'editMedication', catId: cat.id, subId: sub.id, med })}
+                      onDelete={() => deleteMedication(cat.id, sub.id, med.id)}
+                    />
+                  ))
+                )}
+              </div>
+            ) : (
+              <div>
+                {data.categories.length === 0 ? (
+                  <div style={{ textAlign: 'center', padding: '80px 20px', color: C.textMid }}>
+                    <div style={{ fontSize: '4rem', marginBottom: 16, opacity: 0.4 }}>💊</div>
+                    <div style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: 8, color: C.text }}>Start building your formulary</div>
+                    <div style={{ fontSize: '0.85rem', marginBottom: 24, lineHeight: 1.6 }}>
+                      Add categories like "Respiratory System",<br />then add sections like "Asthma" or "URTI",<br />then add your medications.
+                    </div>
+                    <button onClick={() => setModal({ type: 'addCategory' })} style={{ ...saveBtnSt, padding: '10px 24px' }}>
+                      + Add First Category
+                    </button>
+                  </div>
+                ) : (
+                  data.categories.map(cat => (
+                    <CategorySection key={cat.id} cat={cat} patientWeight={data.patientWeight}
+                      expanded={expanded} setExpanded={setExpanded}
+                      onEditCat={() => setModal({ type: 'editCategory', cat })}
+                      onDeleteCat={() => deleteCategory(cat.id)}
+                      onAddSub={() => setModal({ type: 'addSubcategory', catId: cat.id })}
+                      onEditSub={(sub) => setModal({ type: 'editSubcategory', catId: cat.id, sub })}
+                      onDeleteSub={(subId) => deleteSubcategory(cat.id, subId)}
+                      onAddMed={(subId) => setModal({ type: 'addMedication', catId: cat.id, subId })}
+                      onEditMed={(sub, med) => setModal({ type: 'editMedication', catId: cat.id, subId: sub.id, med })}
+                      onDeleteMed={(subId, medId) => deleteMedication(cat.id, subId, medId)}
+                    />
+                  ))
+                )}
+              </div>
+            )}
+          </main>
+
+          {modal && (
+            <Modal onClose={() => setModal(null)}>
+              {modal.type === 'addCategory' && <NameModal title="Add Category" label="Category Name" placeholder="e.g. Respiratory System, Cardiology" onSave={(n) => { addCategory(n); setModal(null); }} onClose={() => setModal(null)} />}
+              {modal.type === 'editCategory' && <NameModal title="Edit Category" label="Category Name" initial={modal.cat.name} onSave={(n) => { editCategory(modal.cat.id, n); setModal(null); }} onClose={() => setModal(null)} />}
+              {modal.type === 'addSubcategory' && <NameModal title="Add Section" label="Section Name" placeholder="e.g. GERD, Asthma, UTI" onSave={(n) => { addSubcategory(modal.catId, n); setModal(null); }} onClose={() => setModal(null)} />}
+              {modal.type === 'editSubcategory' && <NameModal title="Edit Section" label="Section Name" initial={modal.sub.name} onSave={(n) => { editSubcategory(modal.catId, modal.sub.id, n); setModal(null); }} onClose={() => setModal(null)} />}
+              {modal.type === 'addMedication' && <MedModal title="Add Medication" onSave={(m) => { addMedication(modal.catId, modal.subId, m); setModal(null); }} onClose={() => setModal(null)} />}
+              {modal.type === 'editMedication' && <MedModal title="Edit Medication" initial={modal.med} onSave={(m) => { editMedication(modal.catId, modal.subId, modal.med.id, m); setModal(null); }} onClose={() => setModal(null)} />}
+            </Modal>
+          )}
+
+          {showWCalc && (
+            <Modal onClose={() => setShowWCalc(false)}>
+              <WeightCalcModal
+                onUse={(w) => { updateWeight(String(w)); setShowWCalc(false); showToast(`Weight set to ${w} kg`); }}
+                onClose={() => setShowWCalc(false)}
+              />
+            </Modal>
+          )}
+        </div>
+      );
+    }
+
+    // ─── Category Section ──────────────────────────────────────────────────────
+    function CategorySection({ cat, patientWeight, expanded, setExpanded, onEditCat, onDeleteCat, onAddSub, onEditSub, onDeleteSub, onAddMed, onEditMed, onDeleteMed }) {
+      const isOpen = expanded.cats[cat.id];
+      const [menu, setMenu] = useState(false);
+      const menuRef = useRef(null);
+      const totalMeds = cat.subcategories?.reduce((a, s) => a + (s.medications?.length || 0), 0) || 0;
+
+      useEffect(() => {
+        if (!menu) return;
+        const handler = (e) => { if (menuRef.current && !menuRef.current.contains(e.target)) setMenu(false); };
+        document.addEventListener('mousedown', handler);
+        return () => document.removeEventListener('mousedown', handler);
+      }, [menu]);
+
+      return (
+        <div style={{ marginBottom: 14, border: `1px solid ${C.border}`, borderRadius: 12, overflow: 'hidden' }}>
+          <div style={{ background: `linear-gradient(135deg, ${C.surface} 0%, #0d2040 100%)`, display: 'flex', alignItems: 'center', gap: 8, padding: '11px 14px' }}>
+            <div onClick={() => setExpanded(e => ({ ...e, cats: { ...e.cats, [cat.id]: !isOpen } }))}
+              style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+              <span style={{ color: C.teal, fontWeight: 900, fontSize: '0.95rem', transition: 'transform 0.2s', display: 'inline-block', transform: isOpen ? 'rotate(0deg)' : 'rotate(-90deg)' }}>▾</span>
+              <span style={{ fontWeight: 800, color: C.text, fontSize: '1rem' }}>{cat.name}</span>
+              <span style={{ fontSize: '0.7rem', color: C.textMid, background: C.surface2, borderRadius: 10, padding: '2px 8px', fontWeight: 700 }}>
+                {cat.subcategories?.length || 0} sections · {totalMeds} drugs
+              </span>
+            </div>
+            <button onClick={onAddSub} style={{ background: 'none', border: `1px solid ${C.teal}44`, color: C.teal, borderRadius: 6, padding: '4px 10px', cursor: 'pointer', fontSize: '0.78rem', fontWeight: 700 }}>+ Section</button>
+            <div style={{ position: 'relative' }} ref={menuRef}>
+              <button onClick={() => setMenu(!menu)} style={{ background: 'none', border: `1px solid ${C.border}`, color: C.textMid, borderRadius: 6, padding: '4px 8px', cursor: 'pointer', fontSize: '1rem', lineHeight: 1 }}>⋮</button>
+              {menu && (
+                <div style={{ position: 'absolute', right: 0, top: '110%', background: C.surface, border: `1px solid ${C.border}`, borderRadius: 8, overflow: 'hidden', zIndex: 50, minWidth: 130, boxShadow: '0 8px 30px rgba(0,0,0,0.6)' }}>
+                  <div onClick={() => { onEditCat(); setMenu(false); }} style={{ padding: '10px 16px', cursor: 'pointer', fontSize: '0.85rem', color: C.text }}>✏️ Edit Name</div>
+                  <div onClick={() => { if (window.confirm(`Delete "${cat.name}" and all its content?`)) { onDeleteCat(); setMenu(false); } }} style={{ padding: '10px 16px', cursor: 'pointer', fontSize: '0.85rem', color: C.red, borderTop: `1px solid ${C.border}` }}>🗑️ Delete</div>
+                </div>
+              )}
+            </div>
+          </div>
+          {isOpen && (
+            <div style={{ padding: '10px' }}>
+              {(!cat.subcategories || cat.subcategories.length === 0) && (
+                <div style={{ textAlign: 'center', padding: '24px', color: C.textMid, fontSize: '0.85rem' }}>No sections yet. Tap "+ Section" to add one.</div>
+              )}
+              {cat.subcategories?.map((sub, idx) => (
+                <SubcategorySection key={sub.id} sub={sub} index={idx + 1} patientWeight={patientWeight}
+                  expanded={expanded} setExpanded={setExpanded}
+                  onEditSub={() => onEditSub(sub)} onDeleteSub={() => onDeleteSub(sub.id)}
+                  onAddMed={() => onAddMed(sub.id)} onEditMed={(med) => onEditMed(sub, med)}
+                  onDeleteMed={(medId) => onDeleteMed(sub.id, medId)}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ─── Subcategory Section ───────────────────────────────────────────────────
+    function SubcategorySection({ sub, index, patientWeight, expanded, setExpanded, onEditSub, onDeleteSub, onAddMed, onEditMed, onDeleteMed }) {
+      const isOpen = expanded.subs[sub.id];
+      const [menu, setMenu] = useState(false);
+      const menuRef = useRef(null);
+
+      useEffect(() => {
+        if (!menu) return;
+        const handler = (e) => { if (menuRef.current && !menuRef.current.contains(e.target)) setMenu(false); };
+        document.addEventListener('mousedown', handler);
+        return () => document.removeEventListener('mousedown', handler);
+      }, [menu]);
+
+      return (
+        <div style={{ marginBottom: 8, border: `1px solid ${C.border2}`, borderRadius: 8, overflow: 'hidden' }}>
+          <div style={{ background: C.surface2, display: 'flex', alignItems: 'center', gap: 8, padding: '9px 12px' }}>
+            <div onClick={() => setExpanded(e => ({ ...e, subs: { ...e.subs, [sub.id]: !isOpen } }))}
+              style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+              <span style={{ color: '#5599cc', fontSize: '0.8rem', transition: 'transform 0.2s', display: 'inline-block', transform: isOpen ? 'rotate(0deg)' : 'rotate(-90deg)' }}>▾</span>
+              <span style={{ color: '#a8cce8', fontWeight: 800, fontSize: '0.9rem' }}>{index}. {sub.name}</span>
+              <span style={{ fontSize: '0.68rem', color: C.textMid, background: C.bg, borderRadius: 8, padding: '1px 7px', fontWeight: 700 }}>{sub.medications?.length || 0}</span>
+            </div>
+            <button onClick={onAddMed} style={{ background: 'none', border: `1px solid ${C.teal}44`, color: C.teal, borderRadius: 5, padding: '3px 9px', cursor: 'pointer', fontSize: '0.75rem', fontWeight: 700 }}>+ Drug</button>
+            <div style={{ position: 'relative' }} ref={menuRef}>
+              <button onClick={() => setMenu(!menu)} style={{ background: 'none', border: `1px solid ${C.border}`, color: C.textMid, borderRadius: 5, padding: '3px 7px', cursor: 'pointer', fontSize: '0.9rem', lineHeight: 1 }}>⋮</button>
+              {menu && (
+                <div style={{ position: 'absolute', right: 0, top: '110%', background: C.surface, border: `1px solid ${C.border}`, borderRadius: 8, overflow: 'hidden', zIndex: 50, minWidth: 120, boxShadow: '0 8px 30px rgba(0,0,0,0.6)' }}>
+                  <div onClick={() => { onEditSub(); setMenu(false); }} style={{ padding: '9px 14px', cursor: 'pointer', fontSize: '0.82rem', color: C.text }}>✏️ Edit Name</div>
+                  <div onClick={() => { if (window.confirm(`Delete "${sub.name}"?`)) { onDeleteSub(); setMenu(false); } }} style={{ padding: '9px 14px', cursor: 'pointer', fontSize: '0.82rem', color: C.red, borderTop: `1px solid ${C.border}` }}>🗑️ Delete</div>
+                </div>
+              )}
+            </div>
+          </div>
+          {isOpen && (
+            <div style={{ padding: '8px', background: C.bg }}>
+              {(!sub.medications || sub.medications.length === 0) && (
+                <div style={{ textAlign: 'center', padding: '18px', color: C.textMid, fontSize: '0.82rem' }}>No drugs added yet. Tap "+ Drug" to add.</div>
+              )}
+              {sub.medications?.map(med => (
+                <MedicationCard key={med.id} med={med} patientWeight={patientWeight}
+                  onEdit={() => onEditMed(med)}
+                  onDelete={() => { if (window.confirm(`Delete ${med.name}?`)) onDeleteMed(med.id); }}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ─── Medication Card ───────────────────────────────────────────────────────
+    function MedicationCard({ med, breadcrumb, patientWeight, onEdit, onDelete }) {
+      const doseRes = calcDoseResult(med, patientWeight);
+      const isWeightBased = med.doseUnit?.includes('/kg');
+      return (
+        <div style={{ background: C.surface, border: `1px solid ${C.border2}`, borderRadius: 8, padding: '10px 12px', marginBottom: 6, display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            {breadcrumb && <div style={{ fontSize: '0.7rem', color: C.textMid, marginBottom: 4, fontWeight: 600 }}>{breadcrumb}</div>}
+            <div style={{ fontWeight: 800, color: C.text, fontSize: '0.95rem', marginBottom: 6 }}>{med.name}</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 6 }}>
+              <DosePill icon="💉" label={`${med.dose} ${med.doseUnit}`} color={C.teal} />
+              {med.maxDose && <DosePill icon="🔒" label={`Max: ${med.maxDose} ${med.doseUnit?.split('/')[0]}`} color={C.yellow} />}
+              {med.frequency && <DosePill icon="🕐" label={med.frequency} color="#9b8aff" />}
+              {med.route && <DosePill icon="🧭" label={med.route} color={C.blue} />}
+            </div>
+            {isWeightBased && (
+              doseRes ? (
+                <div style={{ background: doseRes.capped ? '#2d1a00' : C.greenDim, border: `1px solid ${doseRes.capped ? '#5a3a00' : C.greenBorder}`, borderRadius: 7, padding: '6px 10px', display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontSize: '0.8rem' }}>{doseRes.capped ? '⚠️' : '📊'}</span>
+                  <span style={{ color: doseRes.capped ? C.yellow : C.green, fontWeight: 800, fontSize: '0.9rem' }}>{doseRes.value}</span>
+                  <span style={{ color: C.textMid, fontSize: '0.75rem' }}>for {patientWeight} kg</span>
+                  {doseRes.capped && <span style={{ color: C.yellow, fontSize: '0.72rem', fontWeight: 700 }}>CAPPED AT MAX</span>}
+                </div>
+              ) : (
+                <div style={{ color: C.textDim, fontSize: '0.78rem', fontStyle: 'italic', padding: '4px 0' }}>↑ Enter patient weight to auto-calculate dose</div>
+              )
+            )}
+            {med.notes && <div style={{ color: '#7a9090', fontSize: '0.78rem', marginTop: 5, fontStyle: 'italic', borderLeft: `2px solid ${C.border}`, paddingLeft: 8 }}>{med.notes}</div>}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, flexShrink: 0 }}>
+            <button onClick={onEdit} style={{ background: 'none', border: `1px solid ${C.border}`, color: C.textMid, borderRadius: 6, padding: '5px 8px', cursor: 'pointer', fontSize: '0.8rem', lineHeight: 1 }}>✏️</button>
+            <button onClick={onDelete} style={{ background: 'none', border: `1px solid #3a1520`, color: C.red, borderRadius: 6, padding: '5px 8px', cursor: 'pointer', fontSize: '0.8rem', lineHeight: 1 }}>🗑️</button>
+          </div>
+        </div>
+      );
+    }
+
+    function DosePill({ icon, label, color }) {
+      return (
+        <span style={{ display: 'flex', alignItems: 'center', gap: 4, background: C.surface2, border: `1px solid ${C.border}`, borderRadius: 6, padding: '2px 8px', fontSize: '0.76rem', fontWeight: 700, color: color || C.textMid }}>
+          <span style={{ fontSize: '0.7rem' }}>{icon}</span> {label}
+        </span>
+      );
+    }
+
+    // ─── Modals ────────────────────────────────────────────────────────────────
+    function Modal({ onClose, children }) {
+      return (
+        <div onClick={e => { if (e.target === e.currentTarget) onClose(); }}
+          style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', zIndex: 500, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div style={{ background: C.surface, borderRadius: 16, padding: 22, width: '100%', maxWidth: 460, border: `1px solid ${C.border}`, boxShadow: '0 20px 60px rgba(0,0,0,0.8)', maxHeight: '90vh', overflowY: 'auto' }}>
+            {children}
+          </div>
+        </div>
+      );
+    }
+
+    function NameModal({ title, label, placeholder = '', initial = '', onSave, onClose }) {
+      const [val, setVal] = useState(initial);
+      return (
+        <div>
+          <h3 style={{ color: C.teal, margin: '0 0 18px', fontWeight: 900, fontSize: '1.1rem' }}>{title}</h3>
+          <label style={labelSt}>{label}</label>
+          <input autoFocus value={val} onChange={e => setVal(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter' && val.trim()) onSave(val.trim()); }}
+            style={inputStyle} placeholder={placeholder || 'Enter name...'} />
+          <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
+            <button onClick={onClose} style={cancelBtnSt}>Cancel</button>
+            <button onClick={() => val.trim() && onSave(val.trim())} style={{ ...saveBtnSt, flex: 1, opacity: val.trim() ? 1 : 0.5 }}>Save</button>
+          </div>
+        </div>
+      );
+    }
+
+    function MedModal({ title, initial = {}, onSave, onClose }) {
+      const [form, setForm] = useState({
+        name: initial.name || '', dose: initial.dose || '',
+        doseUnit: initial.doseUnit || 'mg/kg', maxDose: initial.maxDose || '',
+        frequency: initial.frequency || '', route: initial.route || '', notes: initial.notes || '',
+      });
+      const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
+      const isWeightBased = form.doseUnit?.includes('/kg');
+      const canSave = form.name.trim() && form.dose;
+      return (
+        <div>
+          <h3 style={{ color: C.teal, margin: '0 0 18px', fontWeight: 900, fontSize: '1.1rem' }}>{title}</h3>
+          <label style={labelSt}>Drug Name *</label>
+          <input autoFocus value={form.name} onChange={e => set('name', e.target.value)} style={inputStyle} placeholder="e.g. Amoxicillin, Paracetamol, Salbutamol" />
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+            <div>
+              <label style={labelSt}>Dose *</label>
+              <input type="number" min="0" step="any" value={form.dose} onChange={e => set('dose', e.target.value)} style={inputStyle} placeholder="e.g. 10" />
+            </div>
+            <div>
+              <label style={labelSt}>Unit *</label>
+              <select value={form.doseUnit} onChange={e => set('doseUnit', e.target.value)} style={{ ...inputStyle, cursor: 'pointer' }}>
+                {DOSE_UNITS.map(u => <option key={u} value={u}>{u}</option>)}
+              </select>
+            </div>
+          </div>
+          {isWeightBased && (
+            <div style={{ marginTop: 12 }}>
+              <label style={labelSt}>Maximum Dose ({form.doseUnit.split('/')[0]}) — optional</label>
+              <input type="number" min="0" step="any" value={form.maxDose} onChange={e => set('maxDose', e.target.value)} style={inputStyle} placeholder="Max dose cap (will show ⚠️ if exceeded)" />
+            </div>
+          )}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+            <div>
+              <label style={labelSt}>Frequency</label>
+              <select value={form.frequency} onChange={e => set('frequency', e.target.value)} style={{ ...inputStyle, cursor: 'pointer' }}>
+                <option value="">— Select —</option>
+                {FREQ_OPTIONS.map(f => <option key={f} value={f}>{f}</option>)}
+              </select>
+            </div>
+            <div>
+              <label style={labelSt}>Route</label>
+              <select value={form.route} onChange={e => set('route', e.target.value)} style={{ ...inputStyle, cursor: 'pointer' }}>
+                <option value="">— Select —</option>
+                <option>Oral (PO)</option><option>IV</option><option>IM</option><option>SC</option>
+                <option>Inhaled</option><option>Topical</option><option>Rectal (PR)</option>
+                <option>Sublingual (SL)</option><option>Intranasal</option>
+              </select>
+            </div>
+          </div>
+          <div style={{ marginTop: 12 }}>
+            <label style={labelSt}>Notes / Instructions (optional)</label>
+            <textarea value={form.notes} onChange={e => set('notes', e.target.value)}
+              style={{ ...inputStyle, resize: 'vertical', minHeight: 64 }}
+              placeholder="e.g. Give with food, dilute 1:1 with water, check renal function..." />
+          </div>
+          <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
+            <button onClick={onClose} style={cancelBtnSt}>Cancel</button>
+            <button onClick={() => canSave && onSave(form)} style={{ ...saveBtnSt, flex: 1, opacity: canSave ? 1 : 0.5 }}>Save Medication</button>
+          </div>
+        </div>
+      );
+    }
+
+    // ─── Weight Calculator ─────────────────────────────────────────────────────
+    function WeightCalcModal({ onUse, onClose }) {
+      const [years, setYears] = useState('');
+      const [months, setMonths] = useState('');
+      const [result, setResult] = useState(undefined);
+      const calculate = () => setResult(estimateWeight(years, months));
+      return (
+        <div>
+          <h3 style={{ color: C.teal, margin: '0 0 6px', fontWeight: 900, fontSize: '1.1rem' }}>📏 Age → Weight Estimator</h3>
+          <p style={{ color: C.textMid, fontSize: '0.78rem', margin: '0 0 18px', lineHeight: 1.6 }}>
+            Estimates pediatric weight using standard clinical formulas (1 month – 12 years)
+          </p>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div>
+              <label style={labelSt}>Years</label>
+              <input type="number" min="0" max="12" value={years} onChange={e => setYears(e.target.value)} onKeyDown={e => e.key === 'Enter' && calculate()} style={inputStyle} placeholder="0" />
+            </div>
+            <div>
+              <label style={labelSt}>Months</label>
+              <input type="number" min="0" max="11" value={months} onChange={e => setMonths(e.target.value)} onKeyDown={e => e.key === 'Enter' && calculate()} style={inputStyle} placeholder="0" />
+            </div>
+          </div>
+          <button onClick={calculate} style={{ ...saveBtnSt, width: '100%', marginTop: 14 }}>Calculate Weight</button>
+          {result !== undefined && (
+            result !== null ? (
+              <div style={{ marginTop: 16, background: C.greenDim, border: `1px solid ${C.greenBorder}`, borderRadius: 12, padding: '18px', textAlign: 'center' }}>
+                <div style={{ color: C.textMid, fontSize: '0.72rem', marginBottom: 6, fontWeight: 700, letterSpacing: '0.1em' }}>ESTIMATED WEIGHT</div>
+                <div style={{ color: C.green, fontSize: '2.4rem', fontWeight: 900, lineHeight: 1, marginBottom: 4 }}>{result} <span style={{ fontSize: '1.2rem' }}>kg</span></div>
+                <div style={{ color: C.textMid, fontSize: '0.82rem', marginBottom: 14 }}>≈ {(result * 2.205).toFixed(1)} lbs</div>
+                <button onClick={() => onUse(result)} style={{ ...saveBtnSt, padding: '9px 28px' }}>✓ Use This Weight</button>
+              </div>
+            ) : (
+              <div style={{ marginTop: 14, background: '#2a1020', border: '1px solid #5a2030', borderRadius: 10, padding: '14px', textAlign: 'center', color: C.red, fontSize: '0.85rem' }}>
+                ⚠️ Age out of range (supported: 1 month to 12 years)
+              </div>
+            )
+          )}
+          <div style={{ marginTop: 16, background: C.surface2, borderRadius: 10, padding: '12px', border: `1px solid ${C.border}` }}>
+            <div style={{ fontSize: '0.72rem', color: C.blue, fontWeight: 800, letterSpacing: '0.05em', marginBottom: 8 }}>REFERENCE TABLE (Pediatrician Clinic)</div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '3px 8px', fontSize: '0.72rem' }}>
+              {WEIGHT_TABLE.map(r => {
+                const label = r.months === 0 ? 'Birth' : r.months < 12 ? `${r.months}m` : r.months === 18 ? '18m' : `${r.months/12}yr`;
+                return (
+                  <div key={r.months} style={{ display: 'flex', justifyContent: 'space-between', color: C.textMid, borderBottom: `1px solid ${C.border2}`, padding: '2px 0' }}>
+                    <span>{label}</span><span style={{ color: C.text, fontWeight: 700 }}>{r.kg}kg</span>
+                  </div>
+                );
+              })}
+            </div>
+            <div style={{ marginTop: 8, fontSize: '0.7rem', color: C.textDim }}>Values between points are interpolated. Verify with actual weight where possible.</div>
+          </div>
+          <button onClick={onClose} style={{ ...cancelBtnSt, width: '100%', marginTop: 12 }}>Close</button>
+        </div>
+      );
+    }
+
+    // ─── Mount ─────────────────────────────────────────────────────────────────
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+
+    // ─── Register Service Worker ───────────────────────────────────────────────
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      });
+    }
+  </script>
+</body>
+</html>
